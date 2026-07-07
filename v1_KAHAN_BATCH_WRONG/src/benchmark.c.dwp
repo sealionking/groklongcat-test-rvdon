@@ -1,0 +1,325 @@
+/*
+ * benchmark.c — Prompt 1/2/3 聚合测试接口实现
+ *
+ * 上层的一个"benchmark run"是 (atoms, steps, mode) 三元组。
+ * 每个 run 在结束时产生：
+ *   - run_summary_t: 汇总指标
+ *   - sys: 同一次 run 中每 100 步记录的数据点 (CSV)
+ *
+ * 设计意图：让 `--mode all` 能在一次程序启动内跑 4 个 mode，
+ * 并把每个 mode 的时间、误差、能量漂移打到 *独立的* CSV，
+ * 便于后续用 scripts/analyze_energy.py 一次性对比。
+ */
+
+/* 让 clock_gettime / posix_memalign / mkdir 等 POSIX 函数声明 */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200112L
+#endif
+
+#include "benchmark.h"
+#include "lj_system.h"
+#include "integrator.h"
+#include "rvx_pf_compat.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <time.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+
+/* ---------- 工具 ---------- */
+
+static double wall_seconds(void)
+{
+#if defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 199309L
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+#else
+    return (double)time(NULL);
+#endif
+}
+
+static void ensure_dir(const char *path)
+{
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        mkdir(path, 0755);
+    }
+}
+
+/* ---------- 主测试接口 ---------- */
+
+void bm_run_single(lj_system_t *sys, md_mode_t mode, int steps,
+                   bm_run_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->mode  = mode;
+    out->atoms = sys->n;
+    out->steps = steps;
+
+    /* 先跑一次 reference 把真值存进 sys->*_ref */
+    lj_build_forces_reference_fp64(sys);
+
+    /* 记录初始能量 */
+    lj_energy_snapshot(sys);
+
+    double t0 = wall_seconds();
+    int sample_interval = 100;
+    int print_interval  = 1000;
+
+    for (int s = 1; s <= steps; s++) {
+        lj_step_verlet(sys, mode);
+
+        /* 每 100 步采样一次能量 */
+        if (s % sample_interval == 0 && out->n_samples < BM_MAX_STEPS_SAMPLES) {
+            bm_sample_t *sp = &out->samples[out->n_samples++];
+            sp->step    = s;
+            sp->ke      = sys->ke;
+            sp->pe      = sys->pe;
+            sp->etotal  = sys->ke + sys->pe;
+            sp->drift   = (sp->etotal - sys->etotal_init) / (float)s;
+        }
+
+        /* 每 1000 步打印一次进度 */
+        if (s % print_interval == 0) {
+            fprintf(stderr, "[%s] step %d / %d, E=%.6f, drift=%.3e\n",
+                    md_mode_name(mode), s, steps,
+                    sys->ke + sys->pe,
+                    (sys->ke + sys->pe - sys->etotal_init) / (float)s);
+        }
+    }
+
+    double t1 = wall_seconds();
+    out->runtime_sec = (float)(t1 - t0);
+
+    /* 计算汇总指标 */
+    out->force_rms_err = lj_force_rms_error(sys);
+
+    /* 能量漂移：用最后 100 步的平均 drift */
+    {
+        double sum_drift = 0.0;
+        int cnt = 0;
+        for (int i = out->n_samples - 100; i < out->n_samples; i++) {
+            if (i < 0) continue;
+            sum_drift += out->samples[i].drift;
+            cnt++;
+        }
+        out->energy_drift_per_step = cnt > 0 ? sum_drift / cnt : 0.0;
+    }
+
+    /* 邻居对/秒：每步 N*(N-1)/2 对，steps 步 */
+    {
+        double total_pairs = (double)sys->n * (double)(sys->n - 1) / 2.0 * (double)steps;
+        out->interactions_per_sec = total_pairs / (t1 - t0);
+    }
+}
+
+/* ---------- 输出 ---------- */
+
+void bm_dump_csv(const bm_run_t *run, const char *outdir)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/energy_%s_N%d_S%d.csv",
+             outdir, md_mode_name(run->mode), (int)run->atoms, run->steps);
+
+    FILE *f = fopen(path, "w");
+    if (!f) {
+        fprintf(stderr, "bm_dump_csv: cannot open %s\n", path);
+        return;
+    }
+    fprintf(f, "step,ke,pe,etotal,drift\n");
+    for (int i = 0; i < run->n_samples; i++) {
+        fprintf(f, "%d,%.8f,%.8f,%.8f,%.3e\n",
+                run->samples[i].step,
+                run->samples[i].ke,
+                run->samples[i].pe,
+                run->samples[i].etotal,
+                run->samples[i].drift);
+    }
+    fclose(f);
+    fprintf(stderr, "bm_dump_csv: wrote %s (%d samples)\n", path, run->n_samples);
+}
+
+void bm_dump_summary(const bm_run_t *run, const char *outdir)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%s/summary.csv", outdir);
+
+    int first_time = 0;
+    {
+        FILE *t = fopen(path, "r");
+        if (!t) first_time = 1;
+        else fclose(t);
+    }
+
+    FILE *f = fopen(path, "a");
+    if (!f) {
+        fprintf(stderr, "bm_dump_summary: cannot open %s\n", path);
+        return;
+    }
+    if (first_time) {
+        fprintf(f, "mode,atoms,steps,runtime_sec,force_rms_err,energy_drift_per_step,interactions_per_sec\n");
+    }
+    fprintf(f, "%s,%d,%d,%.4f,%.6e,%.6e,%.2f\n",
+            md_mode_name(run->mode),
+            (int)run->atoms,
+            run->steps,
+            run->runtime_sec,
+            run->force_rms_err,
+            run->energy_drift_per_step,
+            run->interactions_per_sec);
+    fclose(f);
+}
+
+void bm_print_table(const bm_run_t *run)
+{
+    printf("| %-16s | %10.4f | %10.3e | %12.3e | %10.2f |\n",
+           md_mode_name(run->mode),
+           run->runtime_sec,
+           run->force_rms_err,
+           run->energy_drift_per_step,
+           run->interactions_per_sec);
+}
+
+/* ---------- 主程序 ---------- */
+
+static void print_usage(const char *argv0)
+{
+    fprintf(stderr, "Usage: %s [options]\n", argv0);
+    fprintf(stderr, "  --atoms N       number of atoms (default 256)\n");
+    fprintf(stderr, "  --steps N       number of MD steps (default 5000)\n");
+    fprintf(stderr, "  --mode MODE     naive|vec|kahan|ref|all (default all)\n");
+    fprintf(stderr, "  --outdir PATH   output directory (default results)\n");
+    fprintf(stderr, "  --dt FLOAT      Verlet step size (default 0.005)\n");
+    fprintf(stderr, "  --box FLOAT     box length (auto if 0)\n");
+    fprintf(stderr, "  --seed UINT     RNG seed (default 42)\n");
+}
+
+int main(int argc, char **argv)
+{
+    size_t atoms = 64;
+    int    steps = 5000;
+    const char *mode_str = "all";
+    const char *outdir = "results";
+    float  dt = 0.005f;
+    float  box = 0.0f;
+    unsigned seed = 42;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--atoms") == 0 && i+1 < argc) atoms = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--steps") == 0 && i+1 < argc) steps = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--mode") == 0 && i+1 < argc) mode_str = argv[++i];
+        else if (strcmp(argv[i], "--outdir") == 0 && i+1 < argc) outdir = argv[++i];
+        else if (strcmp(argv[i], "--dt") == 0 && i+1 < argc) dt = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--box") == 0 && i+1 < argc) box = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--seed") == 0 && i+1 < argc) seed = (unsigned)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--help") == 0) { print_usage(argv[0]); return 0; }
+        else { fprintf(stderr, "Unknown arg: %s\n", argv[i]); print_usage(argv[0]); return 1; }
+    }
+
+    /* 自动 box：密度 ~ 0.5 sigma^-3 */
+    if (box <= 0.0f) {
+        float volume = (float)atoms / 0.5f;
+        box = powf(volume, 1.0f/3.0f);
+    }
+
+    /* 解析 mode */
+    md_mode_t modes[4];
+    int nmodes = 0;
+    if (strcmp(mode_str, "all") == 0) {
+        modes[nmodes++] = MD_MODE_NAIVE_FP32;
+        modes[nmodes++] = MD_MODE_RVX_VEC;
+        modes[nmodes++] = MD_MODE_RVX_VEC_KAHAN;
+        modes[nmodes++] = MD_MODE_REFERENCE_FP64;
+    } else if (strcmp(mode_str, "naive") == 0) {
+        modes[nmodes++] = MD_MODE_NAIVE_FP32;
+    } else if (strcmp(mode_str, "vec") == 0) {
+        modes[nmodes++] = MD_MODE_RVX_VEC;
+    } else if (strcmp(mode_str, "kahan") == 0) {
+        modes[nmodes++] = MD_MODE_RVX_VEC_KAHAN;
+    } else if (strcmp(mode_str, "ref") == 0) {
+        modes[nmodes++] = MD_MODE_REFERENCE_FP64;
+    } else {
+        fprintf(stderr, "Unknown mode: %s\n", mode_str);
+        return 1;
+    }
+
+    ensure_dir(outdir);
+
+    printf("# ============================================================\n");
+    printf("# RVDon + Kahan LJ-MD Test Harness\n");
+    printf("# Atoms=%zu  Steps=%d  dt=%.4f  box=%.3f  seed=%u\n",
+           atoms, steps, dt, box, seed);
+    printf("# ============================================================\n");
+    printf("| %-16s | %10s | %10s | %12s | %10s |\n",
+           "Mode", "Runtime(s)", "ForceRMS", "E_drift/step", "Minter/s");
+    printf("|------------------|------------|------------|--------------|------------|\n");
+
+    for (int m = 0; m < nmodes; m++) {
+        lj_system_t *sys = lj_alloc(atoms, box, dt);
+        if (!sys) {
+            fprintf(stderr, "lj_alloc failed\n");
+            return 1;
+        }
+        lj_init_fcc(sys, seed + (unsigned)m);
+
+        /*
+         * 用 reference_fp64 计算一次初始力（并存进 *_ref），
+         * 然后把 reference 里的 PE 快照到 sys->pe 并 zero-center。
+         *
+         * 注意：这里不调用 lj_potential()，因为它会清零 fx/fy/fz，
+         * 破坏 reference force。
+         */
+        lj_build_forces_reference_fp64(sys);
+        /* PE 由 lj_build_forces_reference_fp64 计算完的状态并不存在；
+           我们用单独的 lj_potential 来算一次 PE，但必须保留 force。
+           策略：先把 force 算好存在 ref 里，再备份 fx/fy/fz，调
+           lj_potential() 算 PE，最后把 fx/fy/fz 还原。 */
+        {
+            /* 备份 */
+            float *bfx = (float *)malloc(atoms * sizeof(float));
+            float *bfy = (float *)malloc(atoms * sizeof(float));
+            float *bfz = (float *)malloc(atoms * sizeof(float));
+            memcpy(bfx, sys->fx, atoms * sizeof(float));
+            memcpy(bfy, sys->fy, atoms * sizeof(float));
+            memcpy(bfz, sys->fz, atoms * sizeof(float));
+
+            /* 算 PE（会清 fx/fy/fz，但无关） */
+            lj_potential(sys);
+
+            /* 还原 fx/fy/fz */
+            memcpy(sys->fx, bfx, atoms * sizeof(float));
+            memcpy(sys->fy, bfy, atoms * sizeof(float));
+            memcpy(sys->fz, bfz, atoms * sizeof(float));
+            free(bfx); free(bfy); free(bfz);
+        }
+        lj_energy_snapshot(sys);
+
+        bm_run_t run;
+        bm_run_single(sys, modes[m], steps, &run);
+
+        bm_dump_csv(&run, outdir);
+        bm_dump_summary(&run, outdir);
+        bm_print_table(&run);
+
+        /* 打印部分原子力示例（仅第一个 mode） */
+        if (m == 0) {
+            printf("\n# Sample atom forces (first 4 atoms, mode=%s):\n", md_mode_name(modes[m]));
+            printf("# atom | fx         fy         fz         | ref_fx    ref_fy    ref_fz\n");
+            for (size_t i = 0; i < 4 && i < atoms; i++) {
+                printf("# %4zu | %10.6f %10.6f %10.6f | %10.6f %10.6f %10.6f\n",
+                       i, sys->fx[i], sys->fy[i], sys->fz[i],
+                       sys->fx_ref[i], sys->fy_ref[i], sys->fz_ref[i]);
+            }
+        }
+
+        lj_free(sys);
+    }
+
+    printf("|------------------|------------|------------|--------------|------------|\n");
+    printf("# Results written to %s/\n", outdir);
+    return 0;
+}

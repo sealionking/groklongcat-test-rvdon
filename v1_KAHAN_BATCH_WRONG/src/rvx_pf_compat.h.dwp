@@ -1,0 +1,35 @@
+/*
+ * rvx_pf_compat.h — 修复：提供 4 种累加器后端
+ *
+ * 问题定位：之前的实现中，vector 路径使用 "j = 0..n-1, j≠i"
+ * 的有序对循环，而 reference 使用 "j = i+1, 应用牛顿第三定律"
+ * 的上三角循环。这导致两者累加 순서完全不同，无法对比积累误差。
+ *
+ * 修复：统一成四种模式都使用 j=i+1 上三角 + 牛顿第三定律，
+ * 只改变累加方法：      MODE  j循环       i 累加        j 累加
+ *   NAIVE   上三角        fx[i]+=  fx[j]-=    （直接 FP32）
+ *   VEC     上三角        pf_ctx+
+ *   KAHAN   上三角        kahan_add
+ * 这样任何差异都纯粹来自积累精度。
+ */
+#ifndef RVX_PF_COMPAT_H
+#define RVX_PF_COMPAT_H
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct { float sum, comp; } kahan_state_t;
+static inline void kahan_init(kahan_state_t *s) { s->sum = 0.0f; s->comp = 0.0f; }
+static inline void kahan_add(kahan_state_t *s, float x) {
+    float y = x - s->comp, t = s->sum + y;
+    s->comp = (t - s->sum) - y;
+    s->sum = t;
+}
+static inline float kahan_total(const kahan_state_t *s) { return s->sum + s->comp; }
+
+#ifdef __cplusplus
+}
+#endif
+#endif

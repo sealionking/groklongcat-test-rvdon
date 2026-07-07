@@ -1,0 +1,61 @@
+/*
+ * integrator.h — Velocity Verlet 积分器
+ *
+ * 算法：
+ *   1) v(t+dt/2) = v(t) + (dt/2) * f(t)/m
+ *   2) r(t+dt)   = r(t) + dt * v(t+dt/2)
+ *   3) 更新力 f(t+dt)
+ *   4) v(t+dt)   = v(t+dt/2) + (dt/2) * f(t+dt)/m
+ *
+ * 每步的能量漂移即：
+ *   dE / step = (KE(t) + PE(t)) - (KE(0) + PE(0)) / t
+ * Verlet + LJ short range 在 dt=0.005 时理论上漂移 < 1e-5 / step；
+ * 但 FP32 累加误差会让 naive_fp32 轻松到 1e-4 量级。
+ *
+ * 为什么半步长里的速度必须保持一致：Verlet 是辛的 (symplectic) 当且仅当
+ * 加速度只在位置更新之后重新算一次。任何步中间的力重算都会破坏
+ * Hamiltonian 守恒的辛几何结构；这里我们遵守标准两步 Verlet。
+ */
+#ifndef INTEGRATOR_H
+#define INTEGRATOR_H
+
+#include "lj_system.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * 模式标识。上层通过这个枚举把积分与力计算解耦：
+ *   在不同 mode 下 MD_step 走不同的 force path。
+ */
+typedef enum {
+    MD_MODE_NAIVE_FP32       = 0,
+    MD_MODE_RVX_VEC          = 1,
+    MD_MODE_RVX_VEC_KAHAN    = 2,
+    MD_MODE_REFERENCE_FP64   = 3,
+    MD_MODE_COUNT
+} md_mode_t;
+
+const char *md_mode_name(md_mode_t m);
+
+/*
+ * lj_step_verlet: 完整 Verlet 半步步长积分。
+ *   它：
+ *     - 用 sys->fx/fy/fz 当前力做半步步长 (a)
+ *     - 推进位置 (b)
+ *     - 把 sys->fx/fy/fz 清零
+ *     - 调用 mode 对应的 force 构建 (c)
+ *     - 再次半步步长推进速度 (d)
+ *     - 更新 KE/PE/etotal
+ *
+ *  重要note：(a) / (b) 步后力会被清空再重建；这保证 (c) 和 (d) 步用的是
+ *  相同的力场快照——Verlet 的关键。
+ */
+void lj_step_verlet(lj_system_t *sys, md_mode_t mode);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* INTEGRATOR_H */

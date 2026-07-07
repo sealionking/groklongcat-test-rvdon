@@ -1,0 +1,72 @@
+# Makefile — RVDon + Kahan LJ-MD Test Harness
+#
+# 支持三种构建模式：
+#   MODE=sim (默认) — 本机 x86_64 软件模拟路径
+#   MODE=rvv        — RISC-V V Extension 交叉编译
+#   MODE=debug      — 本机调试（-O0 -g -fsanitize=address）
+#
+# 用法：
+#   make                      # 默认 sim 模式
+#   make MODE=rvv CROSS=riscv64-linux-gnu- VLEN=512
+#   make run MODE=sim
+#   make clean
+
+# ---------- 配置 ----------
+CROSS      ?=
+VLEN       ?= 512
+MODE       ?= sim
+BUILD_DIR  ?= build
+RESULTS    ?= results
+
+CC         ?= $(CROSS)gcc
+CFLAGS     ?= -Wall -Wextra -Wpedantic -std=c11 -Iinclude -Wno-unused-function
+LDFLAGS    ?= -lm
+
+# ---------- 模式特定 ----------
+ifeq ($(MODE),sim)
+  CFLAGS += -DPF_VLEN_WORDS=16 -O2 -DNDEBUG
+endif
+
+ifeq ($(MODE),rvv)
+  # RISC-V V Extension 交叉编译
+  CFLAGS += -march=rv64gcv -mabi=lp64d -DPF_VLEN_WORDS=$(shell echo $$(($(VLEN)/32))) -O2 -DNDEBUG
+endif
+
+ifeq ($(MODE),debug)
+  CFLAGS += -DPF_VLEN_WORDS=16 -O0 -g -fsanitize=address -fno-omit-frame-pointer
+  LDFLAGS += -fsanitize=address
+endif
+
+# ---------- 源文件 ----------
+SRCS := src/lj_system.c \
+        src/integrator.c \
+        src/benchmark.c
+
+OBJS := $(SRCS:src/%.c=$(BUILD_DIR)/%.o)
+DEPS := $(OBJS:.o=.d)
+
+TARGET := $(BUILD_DIR)/md_bench
+
+# ---------- 规则 ----------
+.PHONY: all run clean dirs
+
+all: dirs $(TARGET)
+
+dirs:
+	@mkdir -p $(BUILD_DIR) $(RESULTS)
+
+$(TARGET): $(OBJS)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+$(BUILD_DIR)/%.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
+
+run: all
+	./$(TARGET) --atoms 256 --steps 5000 --mode all --outdir $(RESULTS)
+
+clean:
+	rm -rf $(BUILD_DIR) $(RESULTS)
+
+# 依赖
+-include $(DEPS)

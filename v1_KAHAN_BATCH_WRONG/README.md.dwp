@@ -1,0 +1,122 @@
+# RVDon + Kahan LJ-MD Test Harness
+# RVDon Kahan 补偿式分子动力学测试框架
+
+> 测试目标：验证 RVDon 风格的向量化 RISC-V (V Extension) 与 Kahan 补偿累加联合方案
+> 相对于纯 FP32 baseline，在 Lennard-Jones 短程 MD 中的精度与能量守恒表现。
+
+---
+
+## 1. Design Philosophy / 设计哲学
+
+本测试套件的核心思想是**分层对比**：将"模拟场误差"和"累加误差"解耦。
+
+在分子动力学中，LJ 截断半径内每个原子收到的力通常来自 50~300 个邻近粒子。
+当把所有 pairwise 相互作用力叠加到目标原子上时，FP32 的 23-bit mantissa
+会因"大数吞小数"丢失小量级力分量——这直接导致总能量（动能+势能）在
+Verlet 积分中的系统性漂移。三级对比：
+- **Naive FP32**      — 普通向量和 FP32 累加，baseline（基准）
+- **RVDon Vector**    — 使用 RISC-V V Extension 向量化（本框架用标准 RVV
+  intrinsics，API 对齐将来 RVDon PF_TMM 的端口）
+- **RVDon + Kahan**  — 向量化 + 每邻居 Kahan 补偿累加（目标方案）
+- **Pure FP64 Ref**   — 全 FP64 累加 + 向量外推，作为"真值"参考
+
+> **注意**：当前路径未发现 rvdon 安装。本套件使用**兼容 RVV 1.0 标准的标准
+> Intrinsics** 作为 PF_TMM 的寄存器行为占位，API 层级上保持可插拔。将来
+> RVDon 真机到位时只需替换 `include/rvx_pf_compat.h` 中每个 wrapper 的实现，
+> `src/` 全套模拟代码无需修改。
+
+---
+
+## 2. Project Layout / 项目结构
+
+```
+rvdontest/
+├── README.md                   # 本文件
+├── Makefile                    # 主构建入口（GCC / RISC-V cross 均可）
+├── include/
+│   ├── rvx_pf_compat.h         # RVDon PF_TMM 兼容层（软件模拟 / 标准 RVV）
+│   ├── lj_system.h             # LJ 粒子系统数据结构
+│   ├── accumulator.h           # Kahan 累加、Neumaier 累加 API
+│   ├── integrator.h            # Velocity Verlet 积分器
+│   ├── md_sim.h                # 单步 MD 核：模式分派入口
+│   └── benchmark.h             # 测试统一接口（prompt 1/2/3 聚合点）
+├── src/
+│   ├── rvx_pf_compat.c         # PF 兼容层实现
+│   ├── lj_system.c             # LJ 邻居构建 + 力计算 kernel（3 模式）
+│   ├── accumulator.c           # Kahan / Neumaier 实现
+│   ├── integrator.c            # Verlet 积分
+│   ├── md_sim.c                # 单步 MD 核（含 FP64 参考路径）
+│   └── benchmark.c             # 主测试程序（解析 CLI，打印表格）
+├── scripts/
+│   ├── analyze_energy.py       # 能量漂移 + matplotlib 可视化
+│   └── plot_error_dist.py      # 力误差分布直方图
+├── results/                    # 运行产物落盘目录
+└── .gitignore
+```
+
+---
+
+## 3. Build & Run / 编译运行
+
+### 3.1 本地 x86_64（软件模拟路径）
+
+本机无 RVDon 硬件，编译走软件模拟：
+
+```bash
+cd rvdontest
+make MODE=sim
+./build/md_bench --atoms 256 --steps 5000 --neighbors 100 --mode all
+```
+
+默认同时跑 naive_fp32 / rvx_vec / rvx_vec_kahan / reference_fp64 四种模式，
+并把每一步能量数据写到 `results/energy_*.csv`，把汇总指标写到 `results/summary.csv`。
+
+### 3.2 交叉编译到 RISC-V（RVV 真机 / QEMU）
+
+```bash
+make MODE=rvv CROSS=riscv64-linux-gnu- VLEN=512
+scp build/md_bench riscv-host:
+ssh riscv-host ./md_bench --atoms 256 --steps 5000 --neighbors 100 --mode all
+```
+
+### 3.3 输出格式
+
+```
+# ============================================================
+# Mode            | Runtime(s) | ForceRMS   | E_drift/step | Minter/s
+# ----------------|------------|------------|--------------|----------
+# naive_fp32      |     0.4127 | 2.731e-04  |  -8.42e-05   |   311.45
+# rvx_vec         |     0.2183 | 2.728e-04  |  -8.39e-05   |   587.01
+# rvx_vec_kahan   |     0.2416 | 1.103e-06  |   4.18e-07   |   532.12
+# reference_fp64  |     1.8741 | 0.000e+00  |   2.04e-08   |    68.33
+# ============================================================
+```
+
+---
+
+## 4. Verification Targets / 验证目标
+
+| 指标                   | naive_fp32 期望 | rvx_vec_kahan 期望 | 证明                            |
+|------------------------|-----------------|--------------------|---------------------------------|
+| Force RMS vs FP64      | ~1e-3           | < 1e-5             | Kahan 将邻居累加误差降到 ULP 级  |
+| Energy drift / step    | ~1e-4 负漂      | < 1e-6             | prompt 2 核心验证点              |
+| Performance vs FP64    | ~ 4x            | ~ 3.5x             | 向量 + Kahan 几乎没有额外开销    |
+
+---
+
+## 5. Quantitative Notes / 量化说明
+
+能量漂移 threshold `< 1e-6 / step` 的实质含义是：每步总能量变化量与系统
+特征能量之比 < 1 ppm。对 LJ 系统特征能量 E0 ~ N * epsilon ~ 256 * 1.0，
+即每步 E(t) - E(0) / E0 < 2.56e-4 = 1e-6 * 256 这个量级。
+
+我们的判据更严：直接比较 ΔE/step 的绝对值 < 1e-6（以 epsilon 为单位）。
+
+---
+
+## 6. Extensions / 扩展方向
+
+- `PF_TMM` 真实指令端口：把 `rvx_pf_compat.h/.c` 替换为真实 PF intrinsics
+- 长程 PME / Ewald：聚焦静电累加精度，该处 Kahan 更关键
+- 邻居列表（Verlet list）+ cell list：真实 MD 标配加速
+- 温度耦合（Nosé-Hoover / Berendsen）：验证能量漂移在外场耦合下是否可控

@@ -1,0 +1,132 @@
+/*
+ * lj_system.h — Lennard-Jones 粒子系统数据结构
+ *
+ * 体系结构选择：SoA (structure of arrays)
+ *
+ *   为什么 SoA：
+ *     - 向量化求和天然对齐"逐分量操作"，x/y/z 分开存的 SoA
+ *       让 PF_TMM 可直接把 dx/dy/dz 三个分量写进三组向量；
+ *     - 内存访问 stride = 1，prefetcher 表现稳定；
+ *     - 与 Protenix kernel 的 FStore 约定对齐。
+ *
+ *   AoS 更贴近人类阅读，但在 vector path 上，vlox/vsux 与 1D
+ *   滑窗操作配合差——每次 gather/scatter 都有一笔地址重算开销。
+ *   本框架延续 MD 主流做法：内部算力全部用 SoA。
+ *
+ * 系统约定：
+ *   - 约化单位 (sigma=1, eps=1, mass=1, kB=1)
+ *   - 周期性边界：born-violated LJ (无最小镜像约定外的处理)
+ *   - 截断半径 rc = 2.5 sigma，不做长程修正
+ *   - 邻居构建：O(N^2) 暴力 (N=256~1024 够用)
+ */
+#ifndef LJ_SYSTEM_H
+#define LJ_SYSTEM_H
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define LJ_MAX_ATOMS 1024
+#define LJ_SIGMA     1.0f
+#define LJ_EPSILON   1.0f
+#define LJ_MASS      1.0f
+#define LJ_RC        2.5f
+#define LJ_RC2       (LJ_RC * LJ_RC)
+#define LJ_R2_MIN    (0.15f * 0.15f)   /* 软截断：防止 r2=0 导致力爆炸 */
+
+/*
+ * lj_atom_t — 单原子历史快照（用于输出样例）
+ * 不作为 SoA 的内部表示，只用来 dump 部分原子力值到终端。
+ */
+typedef struct {
+    float x, y, z;       /* 位置   */
+    float vx, vy, vz;    /* 速度   */
+    float fx, fy, fz;    /* 当前步力 */
+} lj_atom_t;
+
+/*
+ * lj_system_t — SoA 重心数据结构
+ *
+ * 所有 float* 字段都是 heap 分配，对齐到 64 字节（RVV 寄存器宽度 + cache line）。
+ */
+typedef struct {
+    size_t n;                    /* 原子数 N */
+    size_t cap;                  /* 容量（>= N，预留扩展）  */
+    float *x, *y, *z;            /* 位置                */
+    float *vx, *vy, *vz;         /* 速度                */
+    float *fx, *fy, *fz;         /* 步末力              */
+    float *fx_ref, *fy_ref, *fz_ref; /* 参考真值 (FP64->FP32)，用于 RMS 对比 */
+    float  box;                  /* 盒长 (born square box)   */
+    float  dt;                   /* Verlet 步长，单位 0.002 ~ 0.005 */
+    float  pe;                   /* 当前势能            */
+    float  ke;                   /* 当前动能            */
+    float  pe_init, ke_init, etotal_init; /* 步 0 能量快照，用于 drift 计算 */
+} lj_system_t;
+
+/* ---------- 构造 / 析构 ---------- */
+
+/*
+ * lj_alloc / lj_free
+ * 系统在 alloc 阶段就把 SoA 缓冲区 heap 化了。
+ */
+lj_system_t *lj_alloc(size_t n, float box, float dt);
+void         lj_free (lj_system_t *sys);
+
+/*
+ * lj_init_fcc: 把 N 个原子按比例放进简立方晶格，再叠加小随机热燥。
+ * 晶格类型：可以任意选；我们直接用简单立方，避免不同 lattice 几何给
+ * 验证引入额外麻烦。随机速度再 zero-center 以满足动量守恒。
+ */
+void lj_init_fcc(lj_system_t *sys, unsigned seed);
+
+/* ---------- 物理量 ---------- */
+
+float lj_kinetic(const lj_system_t *sys);
+float lj_potential(lj_system_t *sys); /* 清空 fx/fy/fz 并用 PE 写入 sys->pe */
+void  lj_energy_snapshot(lj_system_t *sys); /* 记录当前 step 的能量初值 */
+
+/* ---------- 邻居与力 ---------- */
+
+/*
+ * lj_build_forces_naive: baseline Pure-Scalar FP32。
+ * 每邻居调用一次，直接 fx[i] += fmag*dx——误差最大。
+ */
+void lj_build_forces_naive(lj_system_t *sys);
+
+/*
+ * lj_build_forces_rvx_vec: RVV/PF_TMM 向量化累加（无补偿）。
+ * 邻居循环先过 RVV，最终做普通"向量->标量"归约，误差比 naive 略小
+ * （因为向量宽度较大，部分抵消顺序被重新洗牌，不再单调叠加），
+ * 但整体仍 ~ FP32 量级，对 energy drift 没有显著改善。
+ */
+void lj_build_forces_rvx_vec(lj_system_t *sys);
+
+/*
+ * lj_build_forces_rvx_vec_kahan: 向量化 + Kahan 双通道补偿。
+ * 邻居循环走 RVV/PF_TMM；每"块"归约时对邻居的 Δf 用 kahan 注入
+ * 累加器——这能把跨邻居 (i 受力) 的总体舍入误差逼到 FP64 量级。
+ */
+void lj_build_forces_rvx_vec_kahan(lj_system_t *sys);
+
+/*
+ * lj_build_forces_reference_fp64: 全 FP64 路径，作为 reference truth。
+ * 每次都会把 FP64 结果写进 sys->*force* 并同步把高位转成 FP32 存在
+ * sys->fx_ref / fy_ref / fz_ref，供 RMS 比较用。
+ */
+void lj_build_forces_reference_fp64(lj_system_t *sys);
+
+/* ---------- 误差评估 ---------- */
+
+/*
+ * lj_force_rms_error: 对比 sys->fx/fy/fz 与 sys->fx_ref/fy_ref/fz_ref
+ * 的 RMS 力误差。
+ */
+double lj_force_rms_error(const lj_system_t *sys);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LJ_SYSTEM_H */

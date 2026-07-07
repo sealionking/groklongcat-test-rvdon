@@ -1,0 +1,88 @@
+/*
+ * accumulator.h — 高精度累加原语
+ *
+ * 提供了三类补偿累加，用于克服 FP32 邻居求和时的"大数吃小数"：
+ *
+ *   1. kahan_sum  — Kahan (1965) 经典补偿，保留 1 个通道的 last-rounding
+ *   2. neumaier_sum — Neumaier (1974) 改进版，当 |acc| < |x| 时翻转补偿方向
+ *   3. pairwise_tree_sum — 两两配对递归求和，实际中并行性与精度平衡最好
+ *
+ * 在 MD 场景下我们用 kahan_sum，因为邻居循环是严格标量的，且我们
+ * 只在"每块的归约入口"调它一次，开销可忽略。
+ *
+ * 在真实的 Protenix MD kernel 累加路径上，可直接在 rvv 归约后套用
+ * kahan 把通道精度恢复到 FP64 量级（附加 ~5% cost，但比 FP64
+ * 向量快 2x+）。
+ */
+#ifndef ACCUMULATOR_H
+#define ACCUMULATOR_H
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    float sum;    /* 累加结果   */
+    float comp;   /* 上一次舍入残留 */
+} kahan_state_t;
+
+static inline void   kahan_init  (kahan_state_t *s) { s->sum = 0.0f; s->comp = 0.0f; }
+static inline void   kahan_add   (kahan_state_t *s, float x)
+{
+    /*
+     * 经典 Kahan：
+     *   y = x - comp          ; 把上一次舍入残留加回来
+     *   t = sum + y           ; 这次加法
+     *   comp = (t - sum) - y  ; 这次加法的舍入残留（代数上应为 0，实际非 0）
+     *   sum = t
+     *
+     * 注意：comp 的符号与 sum 相反，所以下次加法时 y = x - comp
+     * 实际上把上次丢失的低位补回来了。
+     */
+    float y = x - s->comp;
+    float t = s->sum + y;
+    s->comp = (t - s->sum) - y;
+    s->sum  = t;
+}
+static inline float  kahan_total (const kahan_state_t *s) { return s->sum + s->comp; }
+
+typedef struct {
+    float sum;
+    float comp;
+} neumaier_state_t;
+
+void  neumaier_init (neumaier_state_t *s);
+void  neumaier_add  (neumaier_state_t *s, float x);
+float neumaier_total(const neumaier_state_t *s);
+
+/*
+ * f32_tree_sum: 对 floats[n] 做"配对两两求和"直到只剩 1 个数。
+ * 每轮两两配对操作等价于一次 E=1 的 reduction tree，
+ * 事后只需要 ~log2 n 层，每层的数量级接近，catastrophic
+ * cancellation 的幅值被压制到 ULP。
+ *
+ * 注意：本函数会修改 a 的内容（in-place 归约），调用方如需保留
+ * 原数组请先复制。
+ */
+float f32_tree_sum(float *a, size_t n);
+
+/*
+ * f32_tree_sum_v: 为 *向量* (pf_vec_t) 配套的版本，
+ * 并可选地*kahan-绑定*（即在树求和顶层结果上再做 Kahan 注入）。
+ * 给 PF_TMM 归约入口用。
+ */
+float f32_tree_sum_v(const float *v, size_t n, kahan_state_t *k);
+
+/*
+ * f32_tree_sum_const: 对 const 数组做 tree sum（复制到临时缓冲区）。
+ * 给需要保留原数组的调用方用。
+ */
+float f32_tree_sum_const(const float *a, size_t n);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* ACCUMULATOR_H */

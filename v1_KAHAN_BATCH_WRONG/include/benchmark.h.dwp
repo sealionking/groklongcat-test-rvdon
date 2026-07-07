@@ -1,0 +1,79 @@
+/*
+ * benchmark.h — Prompt 1/2/3 聚合测试接口
+ *
+ * 上层的一个"benchmark run"是 (atoms, steps, mode) 三元组。
+ * 每个 run 在结束时产生：
+ *   - run_summary_t: 汇总指标
+ *   - sys: 同一次 run 中每 100 步记录的数据点 (CSV)
+ *
+ * 设计意图：让 `--mode all` 能在一次程序启动内跑 4 个 mode，
+ * 并把每个 mode 的时间、误差、能量漂移打到 *独立的* CSV，
+ * 便于后续用 scripts/analyze_energy.py 一次性对比。
+ */
+#ifndef BENCHMARK_H
+#define BENCHMARK_H
+
+#include "lj_system.h"
+#include "integrator.h"
+#include <stdio.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define BM_MAX_STEPS_SAMPLES 20000
+
+/*
+ * bm_sample_t——单次能量采样数据点。
+ */
+typedef struct {
+    int    step;
+    float  ke, pe, etotal, drift; /* drift = (E_now - E0)/step_size */
+} bm_sample_t;
+
+typedef struct {
+    md_mode_t mode;
+    size_t    atoms;
+    int       steps;
+    float     runtime_sec;        /* 总 wall-clock 时间 (s) */
+    double    force_rms_err;      /* 与 FP64 参考的 RMS 力误差 */
+    double    energy_drift_per_step; /* 每步能量漂移 (epsilon/step) */
+    double    interactions_per_sec;  /* 邻居对/秒 */
+    int       n_samples;
+    bm_sample_t samples[BM_MAX_STEPS_SAMPLES];
+} bm_run_t;
+
+/*
+ * bm_run_single: 跑一个 mode 的完整 MD 模拟。
+ *   - 每 100 步采样一次能量
+ *   - 每 1000 步打印一次进度到 stderr
+ *   - 结束时把 summary 填进 out
+ *
+ * 注意：该函数会修改 sys 的状态（位置/速度/力），调用方
+ * 如果需要保留初始状态，请在调用前复制一份。
+ */
+void bm_run_single(lj_system_t *sys, md_mode_t mode, int steps,
+                   bm_run_t *out);
+
+/*
+ * bm_dump_csv: 把 run 的 samples 写到 results/energy_<mode>.csv。
+ * 列：step, ke, pe, etotal, drift
+ */
+void bm_dump_csv(const bm_run_t *run, const char *outdir);
+
+/*
+ * bm_dump_summary: 把 run 的汇总指标写到 results/summary.csv。
+ * 列：mode, atoms, steps, runtime, force_rms, drift_per_step, mintps
+ */
+void bm_dump_summary(const bm_run_t *run, const char *outdir);
+
+/*
+ * bm_print_table: 把 run 的汇总指标打印到 stdout，格式对齐。
+ */
+void bm_print_table(const bm_run_t *run);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* BENCHMARK_H */

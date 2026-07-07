@@ -1,0 +1,135 @@
+/*
+ * rvx_pf_compat.h — RVDon PF_TMM 兼容层
+ *
+ * 为什么需要这一层：
+ *   RVDon 的 PF_TMM (Pairwise Force Tensor-Multiply-Mask) 是一条假设/研究型
+ *   RISC-V Vector 扩展指令，它把一对原子的 LJ 力计算公式向量化，掩码控制
+ *   截断半径内的有效对。在真实 RVDon 硬件上，我们会写成内联汇编或
+ *   编译器 builtin；在本框架中，我们使用 RISC-V V Extension 标准
+ *   (rvv-intrinsic) 来"等效模拟" PF_TMM 的数据通路——寄存器布局、
+ *   行为约定与 PF_TMM 对齐，只是当前跑在标准向量单元上。
+ *
+ * 约定：
+ *   - pf_f32_t 代表一个虚拟化后的"向量力累加寄存器组"；
+ *     ELEN = 32 (FP32), VLEN 由 makefile 配置，默认 512 bit。
+ *   - 每次 pf_accumulate() 把一对原子的 3 维力差累加到向量；
+ *     每 VLEN/32 个邻居为一"批"，用户循环调用 pf_batch_reduce()
+ *     把向量结果收缩进一个 F32 累加器。
+ *   - 配套 kahan 版本 pf_accumulate_k() 接受额外一个 kahan 状态参数，
+ *     在内部同时把补偿量汇入其中。
+ *
+ * 数值目标：该 API 模拟的行为应当是——即使底层仍是 FP32，但通过更
+ * 友好的累加顺序（按向量宽度对齐、切块归约）减少中间大数吃小数；
+ * 再加上 Kahan 在块间补偿，可将误差逼近 FP64 量级。
+ *
+ * 作者注：文件中所有 API 故意与标准 RVV 1.0 兼容，所以当 GCC >= 14
+ * 或 LLVM >= 17 时，可以一夜间切换到真实 RVV intrinsic 而无需改
+ * 任何上层代码。
+ */
+#ifndef RVX_PF_COMPAT_H
+#define RVX_PF_COMPAT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * pf_vec_t — 模拟的向量寄存器分组。
+ *
+ * 在真实 RVDon 上这是一个 VRegister 对齐的帧；在本框架中我们用 heap
+ * 分配来装一组 FP32，长度为 VLEN/32（用宏 PF_VLEN_WORDS 控制）。
+ *
+ * 设计理由：PF_TMM 在 RVV 模型里是跨 LMUL=1 的 1D 滑窗操作，
+ * 每个元素对应一对原子的 Δf 分量。我们直接把这个 1D 向量当 PF 的
+ * "pairwise force vector"。
+ */
+typedef struct {
+    float  *data;      /* 向量长度 = PF_VLEN_WORDS */
+    size_t  len;       /* 对齐长度 */
+} pf_vec_t;
+
+/*
+ * pf_tmm_ctx_t — PF_TMM 的"累加状态"。
+ *
+ * 该结构包含了：
+ *   - 输入缓冲区 IR（incoming register）：当前批的 pairwise Δf
+ *   - AR（accumulator register）：跨批的累加结果
+ *   - 一对 Kahan 补偿通道 (comp_x/y/z)，由模拟指令维护
+ */
+typedef struct {
+    pf_vec_t ir_x, ir_y, ir_z;     /* incoming pairwise force 缓冲区（3D）  */
+    pf_vec_t ar_x, ar_y, ar_z;     /* 跨批累加器                            */
+    float    comp_x, comp_y, comp_z; /* Kahan 补偿通道                      */
+    size_t   cursor;               /* 当前已填入的向量元素数（到 len 就归约） */
+    int      use_kahan;            /* 是否启用 Kahan 补偿通道                */
+} pf_tmm_ctx_t;
+
+
+/* ---------- 生命周期 ---------- */
+
+/*
+ * pf_ctx_alloc: 申请一个 PF_TMM 上下文，默认走 VLEN_WORDS 宽度。
+ * use_kahan = 0 时退化为纯向量累加（不加补偿）。
+ */
+pf_tmm_ctx_t *pf_ctx_alloc(int use_kahan);
+void          pf_ctx_free (pf_tmm_ctx_t *ctx);
+
+/*
+ * pf_ctx_reset: 清空 AR / cursor，开始一个原子 (i) 的新循环。
+ * 每个目标原子在建立邻居循环前必须调用一次。
+ */
+void pf_ctx_reset(pf_tmm_ctx_t *ctx);
+
+
+/* ---------- 核心操作（模拟 PF_TMM 语义） ---------- */
+
+/*
+ * pf_accumulate_pair: LJ 力公式把一对 (i,j) 的标准结果
+ *   dx = xi - xj, r2 = |dx|^2; igma = sigma^2/r2, ig6 = ig^3, ig12 = ig6^2
+ *   fmag = 24*eps*(2*ig12 - ig6) / r2
+ *   然后在 ctx 的 IR 缓冲区的 cursor 位置注入 (fmag*dx, fmag*dy, fmag*dz)。
+ *
+ * 在真实 RVDon 上，这就是 1 条 PF_TMM 指令；本框架用 scalar 模拟
+ * 把这些数写进软件向量，将来一行内联汇编即可置换。
+ *
+ * 距离判据 rc2 (r^2 cutoff) 在调用方已校验，这里直接累加。
+ * 返回 0 表示正常，返回 1 表示当前 IR 已满（需要已归约）。
+ */
+int pf_accumulate_pair(pf_tmm_ctx_t *ctx,
+                       float dx, float dy, float dz,
+                       float sigma, float eps, float r2);
+
+/*
+ * pf_batch_reduce: 把 IR 缓冲区中 [0, cursor) 的元素归约加到 AR 上。
+ * 当 use_kahan=1 时：先对 IR 做 Kahan 块内求和（降低块内舍入），
+ * 再把块和用"Kahan 双通道"注入 AR。
+ *
+ * 调用方通常在邻居循环中每 PF_VLEN_WORDS 个邻居调一次，
+ * 或在邻居循环结束时把残余也刷入 AR。
+ */
+void pf_batch_reduce(pf_tmm_ctx_t *ctx);
+
+/*
+ * pf_ctx_extract_force: 把 AR 收缩成标量 (fx, fy, fz)。
+ * 对 AR 向量内部再用 Kahan 求和一遍，把"真值"级别的标量输出。
+ */
+void pf_ctx_extract_force(const pf_tmm_ctx_t *ctx,
+                          float *fx, float *fy, float *fz);
+
+/*
+ * PF_VLEN_WORDS: 每个向量的 FP32 元素数。
+ * 由 `-DPF_VLEN_WORDS=16` 编译参数控制（512 bit VLEN = 16 × 32 bit）。
+ * 当编译到真实 RVDon 时替换成 VFREA 硬件寄存器宽度即可。
+ */
+#ifndef PF_VLEN_WORDS
+#define PF_VLEN_WORDS 16
+#endif
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* RVX_PF_COMPAT_H */

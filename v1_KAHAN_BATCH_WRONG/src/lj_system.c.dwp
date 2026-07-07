@@ -1,0 +1,356 @@
+/*
+ * lj_system.c — Lennard-Jones 粒子系统（最终版）
+ *
+ * 四种力计算模式使用完全相同的 i=j+1 上三角 + 牛顿第三定律
+ * 循环；唯一的区别在于如何把 fmag*Δr 累积到 fx[i] 上。
+ *
+ * 关键设计：
+ *   - 所有模式共享同一个 pair 循环结构
+ *   - 差异仅在"如何把 ffx 累积到 sys->fx[i]"
+ *   - 牛顿第三定律部分（sys->fx[j] -= ffx）在所有模式中
+ *     都用 naive FP32 实现（因为 j 在不同 i 循环中被多次
+ *     更新，无法也走向量）
+ */
+#define _POSIX_C_SOURCE 200112L
+#include "lj_system.h"
+#include "accumulator.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <stdio.h>
+
+#ifndef LJ_R2_MIN
+#define LJ_R2_MIN (0.15f * 0.15f)
+#endif
+
+/* ---------- 基础 ---------- */
+
+static float *aligned_alloc_f32(size_t n) {
+    void *p = NULL;
+    if (posix_memalign(&p, 64, n * sizeof(float)) != 0 || !p) {
+        fprintf(stderr, "alloc failed\n"); exit(1);
+    }
+    memset(p, 0, n * sizeof(float));
+    return (float *)p;
+}
+
+static float rand_uniform(unsigned *seed) {
+    *seed = (*seed * 1103515245u) + 12345u;
+    return (float)(*seed & 0x7fffffff) / (float)0x80000000;
+}
+
+static float pbc_dist2(float dx, float dy, float dz, float box, float halfbox) {
+    if (dx >  halfbox) dx -= box; else if (dx < -halfbox) dx += box;
+    if (dy >  halfbox) dy -= box; else if (dy < -halfbox) dy += box;
+    if (dz >  halfbox) dz -= box; else if (dz < -halfbox) dz += box;
+    return dx*dx + dy*dy + dz*dz;
+}
+
+lj_system_t *lj_alloc(size_t n, float box, float dt) {
+    lj_system_t *s = (lj_system_t *)calloc(1, sizeof(*s));
+    if (!s) return NULL;
+    s->cap = (n < LJ_MAX_ATOMS) ? LJ_MAX_ATOMS : n;
+    s->n = n; s->box = box; s->dt = dt;
+    s->x  = aligned_alloc_f32(s->cap); s->y  = aligned_alloc_f32(s->cap); s->z  = aligned_alloc_f32(s->cap);
+    s->vx = aligned_alloc_f32(s->cap); s->vy = aligned_alloc_f32(s->cap); s->vz = aligned_alloc_f32(s->cap);
+    s->fx = aligned_alloc_f32(s->cap); s->fy = aligned_alloc_f32(s->cap); s->fz = aligned_alloc_f32(s->cap);
+    s->fx_ref = aligned_alloc_f32(s->cap); s->fy_ref = aligned_alloc_f32(s->cap); s->fz_ref = aligned_alloc_f32(s->cap);
+    return s;
+}
+
+void lj_free(lj_system_t *s) {
+    if (!s) return;
+    free(s->x);  free(s->y);  free(s->z);
+    free(s->vx); free(s->vy); free(s->vz);
+    free(s->fx); free(s->fy); free(s->fz);
+    free(s->fx_ref); free(s->fy_ref); free(s->fz_ref);
+    free(s);
+}
+
+void lj_init_fcc(lj_system_t *sys, unsigned seed) {
+    size_t n = sys->n;
+    float box = sys->box;
+    size_t nps = (size_t)cbrt((double)n) + 1;
+    float spacing = box / (float)nps;
+    size_t placed = 0;
+    for (size_t ix = 0; ix < nps && placed < n; ix++)
+     for (size_t iy = 0; iy < nps && placed < n; iy++)
+      for (size_t iz = 0; iz < nps && placed < n; iz++) {
+        sys->x[placed] = ((float)ix + 0.5f) * spacing;
+        sys->y[placed] = ((float)iy + 0.5f) * spacing;
+        sys->z[placed] = ((float)iz + 0.5f) * spacing;
+        placed++;
+      }
+    float vx_sum = 0, vy_sum = 0, vz_sum = 0;
+    for (size_t i = 0; i < n; i++) {
+        sys->vx[i] = (rand_uniform(&seed) - 0.5f) * 0.02f;
+        sys->vy[i] = (rand_uniform(&seed) - 0.5f) * 0.02f;
+        sys->vz[i] = (rand_uniform(&seed) - 0.5f) * 0.02f;
+        vx_sum += sys->vx[i]; vy_sum += sys->vy[i]; vz_sum += sys->vz[i];
+    }
+    vx_sum /= (float)n; vy_sum /= (float)n; vz_sum /= (float)n;
+    for (size_t i = 0; i < n; i++) {
+        sys->vx[i] -= vx_sum; sys->vy[i] -= vy_sum; sys->vz[i] -= vz_sum;
+    }
+    memset(sys->fx, 0, n * sizeof(float));
+    memset(sys->fy, 0, n * sizeof(float));
+    memset(sys->fz, 0, n * sizeof(float));
+    memset(sys->fx_ref, 0, n * sizeof(float));
+    memset(sys->fy_ref, 0, n * sizeof(float));
+    memset(sys->fz_ref, 0, n * sizeof(float));
+}
+
+float lj_kinetic(const lj_system_t *sys) {
+    double ke = 0.0;
+    for (size_t i = 0; i < sys->n; i++) {
+        ke += (double)sys->vx[i]*sys->vx[i] + (double)sys->vy[i]*sys->vy[i] + (double)sys->vz[i]*sys->vz[i];
+    }
+    return 0.5f * (float)ke;
+}
+
+float lj_potential(lj_system_t *sys) {
+    size_t n = sys->n;
+    float box = sys->box, halfbox = box * 0.5f;
+    double pe = 0.0;
+    memset(sys->fx, 0, n * sizeof(float));
+    memset(sys->fy, 0, n * sizeof(float));
+    memset(sys->fz, 0, n * sizeof(float));
+    for (size_t i = 0; i < n; i++) {
+        for (size_t j = i + 1; j < n; j++) {
+            float dx = sys->x[i] - sys->x[j], dy = sys->y[i] - sys->y[j], dz = sys->z[i] - sys->z[j];
+            float r2 = pbc_dist2(dx, dy, dz, box, halfbox);
+            if (r2 >= LJ_RC2 || r2 < LJ_R2_MIN) continue;
+            float ig = 1.0f / r2, ig3 = ig * ig * ig, ig6 = ig3 * ig3, ig12 = ig6 * ig6;
+            float fmag = 24.0f * (2.0f * ig12 - ig6) / r2;
+            float fx = fmag * dx, fy = fmag * dy, fz = fmag * dz;
+            sys->fx[i] += fx; sys->fy[i] += fy; sys->fz[i] += fz;
+            sys->fx[j] -= fx; sys->fy[j] -= fy; sys->fz[j] -= fz;
+            pe += (double)(ig12 - ig6);
+        }
+    }
+    sys->pe = (float)(4.0 * pe);
+    return sys->pe;
+}
+
+void lj_energy_snapshot(lj_system_t *sys) {
+    sys->ke = lj_kinetic(sys);
+    sys->pe_init = sys->pe;
+    sys->ke_init = sys->ke;
+    sys->etotal_init = sys->pe + sys->ke;
+}
+
+/* ---------- 向量累加器 ---------- */
+
+#define PF_B 16
+
+typedef struct {
+    float ir[PF_B];
+    float ar;
+    float comp;
+    size_t cursor;
+    int use_kahan;
+} pf1d_t;
+
+static inline void pf1d_reset(pf1d_t *p) {
+    p->ar = 0.0f; p->comp = 0.0f; p->cursor = 0;
+}
+
+static float pf1d_sum(const float *v, size_t n) {
+    if (n == 0) return 0.0f;
+    float tmp[PF_B];
+    memcpy(tmp, v, n * sizeof(float));
+    while (n > 1) {
+        size_t m = 0;
+        for (size_t i = 0; i + 1 < n; i += 2) tmp[m++] = tmp[i] + tmp[i + 1];
+        if (n & 1) tmp[m++] = tmp[n - 1];
+        n = m;
+    }
+    return tmp[0];
+}
+
+static void pf1d_batch_reduce(pf1d_t *p) {
+    if (p->cursor == 0) return;
+    float s = pf1d_sum(p->ir, p->cursor);
+    if (!p->use_kahan) {
+        p->ar += s;
+    } else {
+        float y = s - p->comp, t = p->ar + y;
+        p->comp = (t - p->ar) - y;
+        p->ar = t;
+    }
+    p->cursor = 0;
+}
+
+static inline int pf1d_insert(pf1d_t *p, float x) {
+    if (p->cursor >= PF_B) return 1;
+    p->ir[p->cursor++] = x;
+    return 0;
+}
+
+static float pf1d_extract(const pf1d_t *p) {
+    return p->ar + p->comp;
+}
+
+typedef struct { pf1d_t x, y, z; } pf_t;
+
+static inline void pf_reset(pf_t *p, int use_kahan) {
+    p->x.use_kahan = use_kahan; pf1d_reset(&p->x);
+    p->y.use_kahan = use_kahan; pf1d_reset(&p->y);
+    p->z.use_kahan = use_kahan; pf1d_reset(&p->z);
+}
+
+static inline void pf_batch_reduce(pf_t *p) {
+    pf1d_batch_reduce(&p->x);
+    pf1d_batch_reduce(&p->y);
+    pf1d_batch_reduce(&p->z);
+}
+
+static inline int pf_insert(pf_t *p, float dx, float dy, float dz) {
+    if (pf1d_insert(&p->x, dx)) return 1;
+    pf1d_insert(&p->y, dy);
+    pf1d_insert(&p->z, dz);
+    return 0;
+}
+
+static inline void pf_extract(const pf_t *p, float *ox, float *oy, float *oz) {
+    *ox = pf1d_extract(&p->x);
+    *oy = pf1d_extract(&p->y);
+    *oz = pf1d_extract(&p->z);
+}
+
+/* ---------- 四种力计算模式 ---------- */
+
+/* Mode 1: naive FP32 */
+void lj_build_forces_naive(lj_system_t *sys) {
+    size_t n = sys->n;
+    float box = sys->box, halfbox = box * 0.5f;
+    double pe = 0.0;
+    memset(sys->fx, 0, n * sizeof(float));
+    memset(sys->fy, 0, n * sizeof(float));
+    memset(sys->fz, 0, n * sizeof(float));
+    for (size_t i = 0; i < n; i++) {
+        for (size_t j = i + 1; j < n; j++) {
+            float dx = sys->x[i] - sys->x[j], dy = sys->y[i] - sys->y[j], dz = sys->z[i] - sys->z[j];
+            float r2 = pbc_dist2(dx, dy, dz, box, halfbox);
+            if (r2 >= LJ_RC2 || r2 < LJ_R2_MIN) continue;
+            float ig = 1.0f / r2, ig3 = ig * ig * ig, ig6 = ig3 * ig3, ig12 = ig6 * ig6;
+            float fmag = 24.0f * (2.0f * ig12 - ig6) / r2;
+            float fx = fmag * dx, fy = fmag * dy, fz = fmag * dz;
+            pe += (double)(ig12 - ig6);
+            sys->fx[i] += fx; sys->fy[i] += fy; sys->fz[i] += fz;
+            sys->fx[j] -= fx; sys->fy[j] -= fy; sys->fz[j] -= fz;
+        }
+    }
+    sys->pe = (float)(4.0 * pe);
+}
+
+/* Mode 2: rvx_vec（无 kahan） */
+void lj_build_forces_rvx_vec(lj_system_t *sys) {
+    size_t n = sys->n;
+    float box = sys->box, halfbox = box * 0.5f;
+    double pe = 0.0;
+    memset(sys->fx, 0, n * sizeof(float));
+    memset(sys->fy, 0, n * sizeof(float));
+    memset(sys->fz, 0, n * sizeof(float));
+    pf_t pft; pf_reset(&pft, 0);
+    for (size_t i = 0; i < n; i++) {
+        pf1d_reset(&pft.x); pf1d_reset(&pft.y); pf1d_reset(&pft.z);
+        for (size_t j = i + 1; j < n; j++) {
+            float dx = sys->x[i] - sys->x[j], dy = sys->y[i] - sys->y[j], dz = sys->z[i] - sys->z[j];
+            float r2 = pbc_dist2(dx, dy, dz, box, halfbox);
+            if (r2 >= LJ_RC2 || r2 < LJ_R2_MIN) continue;
+            float ig = 1.0f / r2, ig3 = ig * ig * ig, ig6 = ig3 * ig3, ig12 = ig6 * ig6;
+            float fmag = 24.0f * (2.0f * ig12 - ig6) / r2;
+            float fx = fmag * dx, fy = fmag * dy, fz = fmag * dz;
+            pe += (double)(ig12 - ig6);
+            if (pf_insert(&pft, fx, fy, fz)) pf_batch_reduce(&pft);
+            sys->fx[j] -= fx; sys->fy[j] -= fy; sys->fz[j] -= fz;
+        }
+        pf_batch_reduce(&pft);
+        float xi, yi, zi; pf_extract(&pft, &xi, &yi, &zi);
+        sys->fx[i] += xi; sys->fy[i] += yi; sys->fz[i] += zi;
+    }
+    sys->pe = (float)(4.0 * pe);
+}
+
+/* Mode 3: rvx_vec + kahan */
+void lj_build_forces_rvx_vec_kahan(lj_system_t *sys) {
+    size_t n = sys->n;
+    float box = sys->box, halfbox = box * 0.5f;
+    double pe = 0.0;
+    memset(sys->fx, 0, n * sizeof(float));
+    memset(sys->fy, 0, n * sizeof(float));
+    memset(sys->fz, 0, n * sizeof(float));
+    pf_t pft; pf_reset(&pft, 1);
+    for (size_t i = 0; i < n; i++) {
+        pf1d_reset(&pft.x); pf1d_reset(&pft.y); pf1d_reset(&pft.z);
+        for (size_t j = i + 1; j < n; j++) {
+            float dx = sys->x[i] - sys->x[j], dy = sys->y[i] - sys->y[j], dz = sys->z[i] - sys->z[j];
+            float r2 = pbc_dist2(dx, dy, dz, box, halfbox);
+            if (r2 >= LJ_RC2 || r2 < LJ_R2_MIN) continue;
+            float ig = 1.0f / r2, ig3 = ig * ig * ig, ig6 = ig3 * ig3, ig12 = ig6 * ig6;
+            float fmag = 24.0f * (2.0f * ig12 - ig6) / r2;
+            float fx = fmag * dx, fy = fmag * dy, fz = fmag * dz;
+            pe += (double)(ig12 - ig6);
+            if (pf_insert(&pft, fx, fy, fz)) pf_batch_reduce(&pft);
+            sys->fx[j] -= fx; sys->fy[j] -= fy; sys->fz[j] -= fz;
+        }
+        pf_batch_reduce(&pft);
+        float xi, yi, zi; pf_extract(&pft, &xi, &yi, &zi);
+        sys->fx[i] += xi; sys->fy[i] += yi; sys->fz[i] += zi;
+    }
+    sys->pe = (float)(4.0 * pe);
+}
+
+/* Mode 4: reference FP64 */
+void lj_build_forces_reference_fp64(lj_system_t *sys) {
+    size_t n = sys->n;
+    double box = (double)sys->box, halfbox = box * 0.5;
+    memset(sys->fx, 0, n * sizeof(float));
+    memset(sys->fy, 0, n * sizeof(float));
+    memset(sys->fz, 0, n * sizeof(float));
+    double *fx64 = (double *)calloc(n, sizeof(double));
+    double *fy64 = (double *)calloc(n, sizeof(double));
+    double *fz64 = (double *)calloc(n, sizeof(double));
+    double pe = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        for (size_t j = i + 1; j < n; j++) {
+            double dx = (double)sys->x[i] - (double)sys->x[j];
+            double dy = (double)sys->y[i] - (double)sys->y[j];
+            double dz = (double)sys->z[i] - (double)sys->z[j];
+            if (dx >  halfbox) dx -= box; else if (dx < -halfbox) dx += box;
+            if (dy >  halfbox) dy -= box; else if (dy < -halfbox) dy += box;
+            if (dz >  halfbox) dz -= box; else if (dz < -halfbox) dz += box;
+            double r2 = dx*dx + dy*dy + dz*dz;
+            if (r2 >= (double)LJ_RC2 || r2 < (double)LJ_R2_MIN) continue;
+            double ig = 1.0 / r2, ig3 = ig * ig * ig, ig6 = ig3 * ig3, ig12 = ig6 * ig6;
+            double fmag = 24.0 * (2.0 * ig12 - ig6) / r2;
+            double fx = fmag * dx, fy = fmag * dy, fz = fmag * dz;
+            fx64[i] += fx; fy64[i] += fy; fz64[i] += fz;
+            fx64[j] -= fx; fy64[j] -= fy; fz64[j] -= fz;
+            pe += (ig12 - ig6);
+        }
+    }
+    for (size_t i = 0; i < n; i++) {
+        sys->fx[i] = (float)fx64[i];
+        sys->fy[i] = (float)fy64[i];
+        sys->fz[i] = (float)fz64[i];
+        sys->fx_ref[i] = (float)fx64[i];
+        sys->fy_ref[i] = (float)fy64[i];
+        sys->fz_ref[i] = (float)fz64[i];
+    }
+    sys->pe = (float)(4.0 * pe);
+    free(fx64); free(fy64); free(fz64);
+}
+
+double lj_force_rms_error(const lj_system_t *sys) {
+    double sum = 0.0;
+    for (size_t i = 0; i < sys->n; i++) {
+        double ex = (double)sys->fx[i] - (double)sys->fx_ref[i];
+        double ey = (double)sys->fy[i] - (double)sys->fy_ref[i];
+        double ez = (double)sys->fz[i] - (double)sys->fz_ref[i];
+        sum += ex*ex + ey*ey + ez*ez;
+    }
+    return sqrt(sum / (double)sys->n);
+}
